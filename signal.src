@@ -1,0 +1,203 @@
+// machin-signal — the Signal Double Ratchet (X3DH + ratcheting message cipher)
+// in machin (MFL). The message-encryption engine WhatsApp uses on top of the
+// Noise transport (machin-noise) and the stanza codec (machin-wabin).
+//
+// Key schedule + cipher match libsignal exactly (constants fetched from
+// go.mau.fi/libsignal): X3DH master secret = 0xFF*32 || DH1||DH2||DH3, then
+// HKDF(salt=nil, "WhisperText"); root ratchet = HKDF(salt=root,"WhisperRatchet");
+// chain keys = HMAC(ck,0x01)->msg, HMAC(ck,0x02)->next; message keys =
+// HKDF(HMAC(ck,0x01), "WhisperMessageKeys") -> cipherKey32||macKey32||iv16;
+// AES-256-CBC + HMAC-SHA256 truncated to 8. Built on machin's bytes + crypto.
+//
+//   machin-signal      run the X3DH + Double Ratchet loopback self-test
+//
+// The message *framing* here is a simple container (ratchet||counter||ct||mac);
+// the real WhatsApp wire wraps the same keys/cipher in a protobuf SignalMessage
+// (see machin-protobuf). The crypto — KDFs, ratchet, cipher — is libsignal-exact.
+
+func pow2(n) (p) { p = 1  i := 0  for i < n { p = p * 2  i = i + 1 } }
+func hexd(d) (c) { c = charat("0123456789abcdef", d) }
+func b1(nn) (out) { out = from_hex(hexd(nn / 16) + hexd(nn % 16)) }
+func zeros(n) (z) { z = bytes("")  i := 0  for i < n { z = bytes_concat(z, b1(0))  i = i + 1 } }
+func u32be(n) (out) { out = bytes_concat(bytes_concat(b1((n / 16777216) % 256), b1((n / 65536) % 256)), bytes_concat(b1((n / 256) % 256), b1(n % 256))) }
+
+// ---- key-schedule pieces (libsignal-exact) ----
+
+// root ratchet: (newRoot, chain) = HKDF(DH, salt=root, "WhisperRatchet", 64)
+func dr_dh(root, their_pub, our_priv) (newroot, chain) {
+    shared := x25519_shared(our_priv, their_pub)
+    d := hkdf_sha256(shared, root, bytes("WhisperRatchet"), 64)
+    newroot = bytes_sub(d, 0, 32)
+    chain = bytes_sub(d, 32, 64)
+}
+
+// chain key -> next chain key  (HMAC(ck, 0x02))
+func ck_next(ck) (out) { out = hmac_sha256_bytes(ck, b1(2)) }
+
+// chain key -> message keys: HKDF(HMAC(ck,0x01), salt=zero32, "WhisperMessageKeys", 80)
+//   -> cipherKey(32), macKey(32), iv(16)
+func ck_message_keys(ck) (cipherk, mack, iv) {
+    ikm := hmac_sha256_bytes(ck, b1(1))
+    km := hkdf_sha256(ikm, zeros(32), bytes("WhisperMessageKeys"), 80)
+    cipherk = bytes_sub(km, 0, 32)
+    mack = bytes_sub(km, 32, 64)
+    iv = bytes_sub(km, 64, 80)
+}
+
+// X3DH master secret -> (root, chain) via HKDF(salt=zero32, "WhisperText", 64)
+func x3dh_derive(master) (root, chain) {
+    d := hkdf_sha256(master, zeros(32), bytes("WhisperText"), 64)
+    root = bytes_sub(d, 0, 32)
+    chain = bytes_sub(d, 32, 64)
+}
+
+// ---- Double Ratchet session state ----
+
+type Ratchet struct {
+    root bytes
+    send_chain bytes
+    recv_chain bytes
+    send_index int
+    recv_index int
+    our_priv bytes        // our current ratchet private key
+    our_pub bytes
+    their_pub bytes       // their current ratchet public key ("" until known)
+    our_id bytes          // identity public keys (for the MAC)
+    their_id bytes
+}
+
+// Alice (initiator): shared root SK + Bob's ratchet pub -> a sending chain.
+func dr_init_alice(sk, bob_ratchet_pub, alice_id, bob_id) (st) {
+    st = Ratchet{root: sk, their_pub: bob_ratchet_pub, our_id: alice_id, their_id: bob_id}
+    priv := rand_bytes(32)
+    nr, ch := dr_dh(sk, bob_ratchet_pub, priv)
+    st.root = nr
+    st.send_chain = ch
+    st.our_priv = priv
+    st.our_pub = x25519_pub(priv)
+}
+
+// Bob (responder): shared root SK + his own ratchet keypair. He gets chains when
+// Alice's first message arrives (the generic DH-ratchet-on-new-key in decrypt).
+func dr_init_bob(sk, bob_ratchet_priv, bob_id, alice_id) (st) {
+    st = Ratchet{root: sk, our_priv: bob_ratchet_priv, our_pub: x25519_pub(bob_ratchet_priv), our_id: bob_id, their_id: alice_id}
+}
+
+// ---- message protect / unprotect ----
+
+// wire container: ratchet_pub(32) || counter(4 BE) || ciphertext || mac(8)
+func dr_encrypt(st, plaintext) (st2, msg) {
+    st2 = st
+    cipherk, mack, iv := ck_message_keys(st2.send_chain)
+    ct := aes_cbc_encrypt(cipherk, iv, plaintext)
+    counter := st2.send_index
+    body := bytes_concat(st2.our_pub, bytes_concat(u32be(counter), ct))
+    macin := bytes_concat(st2.our_id, bytes_concat(st2.their_id, body))
+    mac := bytes_sub(hmac_sha256_bytes(mack, macin), 0, 8)
+    msg = bytes_concat(body, mac)
+    st2.send_chain = ck_next(st2.send_chain)
+    st2.send_index = counter + 1
+}
+
+func dr_decrypt(st, msg) (st2, pt, ok) {
+    st2 = st
+    ok = false
+    pt = bytes("")
+    n := len(msg)
+    rat := bytes_sub(msg, 0, 32)
+    counter := byte_at(msg, 32) * 16777216 + byte_at(msg, 33) * 65536 + byte_at(msg, 34) * 256 + byte_at(msg, 35)
+    ct := bytes_sub(msg, 36, n - 8)
+    mac := bytes_sub(msg, n - 8, n)
+
+    // DH ratchet when the sender's ratchet key changed
+    if to_hex(rat) != to_hex(st2.their_pub) {
+        nr, rch := dr_dh(st2.root, rat, st2.our_priv)
+        st2.root = nr
+        st2.recv_chain = rch
+        st2.recv_index = 0
+        st2.their_pub = rat
+        npriv := rand_bytes(32)
+        nr2, sch := dr_dh(st2.root, rat, npriv)
+        st2.root = nr2
+        st2.send_chain = sch
+        st2.send_index = 0
+        st2.our_priv = npriv
+        st2.our_pub = x25519_pub(npriv)
+    }
+
+    // advance the receiving chain to the message's counter (in-order)
+    for st2.recv_index < counter {
+        st2.recv_chain = ck_next(st2.recv_chain)
+        st2.recv_index = st2.recv_index + 1
+    }
+    cipherk, mack, iv := ck_message_keys(st2.recv_chain)
+
+    // verify MAC over the same input the sender used (their id is our `their_id`)
+    body := bytes_concat(rat, bytes_concat(u32be(counter), ct))
+    macin := bytes_concat(st2.their_id, bytes_concat(st2.our_id, body))
+    want := bytes_sub(hmac_sha256_bytes(mack, macin), 0, 8)
+    if to_hex(want) != to_hex(mac) { return }
+
+    pt = aes_cbc_decrypt(cipherk, iv, ct)
+    ok = true
+    // step the receiving chain past this message
+    st2.recv_chain = ck_next(st2.recv_chain)
+    st2.recv_index = counter + 1
+}
+
+func yn(label, ok) { print(label)  println(ok) }
+
+func main() {
+    println("machin-signal: Signal Double Ratchet (X3DH + ratchet) loopback self-test")
+    println("")
+
+    // identity + base/prekey keys
+    a_id := rand_bytes(32)
+    b_id := rand_bytes(32)
+    a_base := rand_bytes(32)
+    b_spk := rand_bytes(32)            // Bob's signed pre-key / initial ratchet key
+
+    a_id_pub := x25519_pub(a_id)
+    b_id_pub := x25519_pub(b_id)
+    a_base_pub := x25519_pub(a_base)
+    b_spk_pub := x25519_pub(b_spk)
+
+    // X3DH (3-DH): both sides build the same master secret -> same (root, chain)
+    ff := bytes("")
+    i := 0
+    for i < 32 { ff = bytes_concat(ff, b1(255))  i = i + 1 }
+    // Alice: DH(b_spk, a_id) || DH(b_id, a_base) || DH(b_spk, a_base)
+    a_master := bytes_concat(ff, bytes_concat(x25519_shared(a_id, b_spk_pub), bytes_concat(x25519_shared(a_base, b_id_pub), x25519_shared(a_base, b_spk_pub))))
+    // Bob: DH(a_id, b_spk) || DH(a_base, b_id) || DH(a_base, b_spk)
+    b_master := bytes_concat(ff, bytes_concat(x25519_shared(b_spk, a_id_pub), bytes_concat(x25519_shared(b_id, a_base_pub), x25519_shared(b_spk, a_base_pub))))
+    a_root, _ := x3dh_derive(a_master)
+    b_root, _ := x3dh_derive(b_master)
+    yn("X3DH: both derive same root:    ", to_hex(a_root) == to_hex(b_root))
+
+    // bootstrap the Double Ratchet from the shared root
+    alice := dr_init_alice(a_root, b_spk_pub, a_id_pub, b_id_pub)
+    bob := dr_init_bob(b_root, b_spk, b_id_pub, a_id_pub)
+
+    // Alice -> Bob (two messages: second steps the sending chain, no DH ratchet)
+    alice, m1 := dr_encrypt(alice, bytes("hello bob (1)"))
+    alice, m2 := dr_encrypt(alice, bytes("hello bob (2)"))
+    bob, p1, ok1 := dr_decrypt(bob, m1)
+    bob, p2, ok2 := dr_decrypt(bob, m2)
+    yn("A->B msg1 decrypts:             ", ok1 && bytes_str(p1) == "hello bob (1)")
+    yn("A->B msg2 (chain step):         ", ok2 && bytes_str(p2) == "hello bob (2)")
+
+    // Bob -> Alice (Bob's reply uses his new ratchet key -> Alice DH-ratchets)
+    bob, m3 := dr_encrypt(bob, bytes("hi alice"))
+    alice, p3, ok3 := dr_decrypt(alice, m3)
+    yn("B->A reply (DH ratchet):        ", ok3 && bytes_str(p3) == "hi alice")
+
+    // Alice -> Bob again (Alice ratcheted on receive -> Bob DH-ratchets)
+    alice, m4 := dr_encrypt(alice, bytes("got it"))
+    bob, p4, ok4 := dr_decrypt(bob, m4)
+    yn("A->B after both ratcheted:      ", ok4 && bytes_str(p4) == "got it")
+
+    // a tampered message must fail the MAC
+    bad := bytes_concat(bytes_sub(m4, 0, len(m4) - 1), b1(0))
+    bob2, _, okbad := dr_decrypt(bob, bad)
+    yn("tampered message rejected:      ", okbad == false)
+}
