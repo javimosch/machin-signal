@@ -19,7 +19,7 @@ func pow2(n) (p) { p = 1  i := 0  for i < n { p = p * 2  i = i + 1 } }
 func hexd(d) (c) { c = charat("0123456789abcdef", d) }
 func b1(nn) (out) { out = from_hex(hexd((nn >> 4) & 0xF) + hexd(nn & 0xF)) }
 func zeros(n) (z) { z = bytes("")  i := 0  for i < n { z = bytes_concat(z, b1(0))  i = i + 1 } }
-func u32be(n) (out) { out = bytes_concat(bytes_concat(b1((n / 16777216) % 256), b1((n / 65536) % 256)), bytes_concat(b1((n / 256) % 256), b1(n % 256))) }
+func u32be(n) (out) { out = bytes_concat(bytes_concat(b1((n >> 24) & 0xFF), b1((n >> 16) & 0xFF)), bytes_concat(b1((n >> 8) & 0xFF), b1(n & 0xFF))) }
 
 // ---- key-schedule pieces (libsignal-exact) ----
 
