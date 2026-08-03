@@ -105,7 +105,7 @@ func dr_decrypt(st, msg) (st2, pt, ok) {
     pt = bytes("")
     n := len(msg)
     rat := bytes_sub(msg, 0, 32)
-    counter := byte_at(msg, 32) * 16777216 + byte_at(msg, 33) * 65536 + byte_at(msg, 34) * 256 + byte_at(msg, 35)
+    counter := (byte_at(msg, 32) << 24) | (byte_at(msg, 33) << 16) | (byte_at(msg, 34) << 8) | byte_at(msg, 35)
     ct := bytes_sub(msg, 36, n - 8)
     mac := bytes_sub(msg, n - 8, n)
 
